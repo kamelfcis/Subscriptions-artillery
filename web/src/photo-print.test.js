@@ -16,10 +16,12 @@ import {
   PRINT_DPI,
   SKIN_HUE_MAX,
   SKIN_HUE_MIN,
+  applyAutoPhotoEnhance,
   applyPhotoAdjustments,
   canvasToPngBlob,
   coverFitRect,
   createSrgbCanvas,
+  decodeOriginalBitmap,
   identityPhotoPreset,
   isIdentityAdjustments,
   loadPhotoPreset,
@@ -422,7 +424,63 @@ describe('pixel adjustments', () => {
     expect(greenGain).toBeGreaterThan(1.1);
   });
 
+  it('applies the full saturation reduction on skin hues', () => {
+    const skin = [198, 134, 96, 255];
+    const image = solidImage(3, 3, skin);
+    applyPhotoAdjustments(image, {
+      brightness: 100,
+      contrast: 100,
+      saturation: 0,
+      gamma: 1,
+      sharpness: 0,
+    });
+    expect(chroma(image.data[0], image.data[1], image.data[2])).toBeLessThanOrEqual(1);
+  });
+
+  it('auto enhancement does not raise pre-stretch luma above ~250', () => {
+    const image = solidImage(8, 8, [200, 200, 200, 255]);
+    for (let i = 0; i < image.data.length; i += 4) {
+      const band = i < image.data.length / 3 ? 100 : i < (2 * image.data.length) / 3 ? 150 : 200;
+      image.data[i] = band;
+      image.data[i + 1] = band;
+      image.data[i + 2] = band;
+    }
+    applyAutoPhotoEnhance(image);
+    for (let i = 0; i < image.data.length; i += 4) {
+      expect(rgbLuma(image.data[i], image.data[i + 1], image.data[i + 2])).toBeLessThanOrEqual(HIGHLIGHT_LUMA_MAX + 0.01);
+    }
+  });
+
   it('auto clip constant is about 1 percent', () => {
     expect(AUTO_TAIL_CLIP).toBe(0.01);
+  });
+});
+
+describe('source decoding', () => {
+  it('keeps the byte range of an ArrayBuffer view', async () => {
+    let captured;
+    globalThis.createImageBitmap = vi.fn(async (blob) => {
+      captured = await blobBytes(blob);
+      return makeBitmap(2, 2);
+    });
+    const view = new Uint8Array([9, 1, 2, 3, 8]).subarray(1, 4);
+    await decodeOriginalBitmap(view);
+    expect([...captured]).toEqual([1, 2, 3]);
+  });
+
+  it('closes an owned bitmap if canvas setup fails', async () => {
+    const bitmap = makeBitmap(4, 4);
+    let closed = 0;
+    bitmap.close = () => {
+      closed += 1;
+    };
+    globalThis.createImageBitmap = vi.fn(async () => bitmap);
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = () => null;
+    await expect(preparePhotoForPrint(bitmapBlob(bitmap), { adjustments: IDENTITY_PHOTO_ADJUSTMENTS })).rejects.toThrow(
+      /sRGB 2d canvas unavailable/,
+    );
+    HTMLCanvasElement.prototype.getContext = originalGetContext;
+    expect(closed).toBe(1);
   });
 });

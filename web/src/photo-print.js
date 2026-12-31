@@ -171,7 +171,7 @@ export function identityPhotoPreset() {
 function skinSaturationMultiplier(satPercent, hue, chromatic) {
   const sat = satPercent / 100;
   if (!chromatic || hue < SKIN_HUE_MIN || hue > SKIN_HUE_MAX) return sat;
-  if (sat <= 1) return 1 + (sat - 1) * SKIN_SAT_BOOST_FRACTION;
+  if (sat <= 1) return sat;
   return Math.min(1 + (sat - 1) * SKIN_SAT_BOOST_FRACTION, SKIN_SAT_MAX);
 }
 
@@ -320,10 +320,10 @@ export function applyPercentileStretch(imageData, clip = AUTO_TAIL_CLIP) {
  * Order: gamma, brightness, midpoint contrast, saturation (skin-hue milder),
  * unsharp-mask sharpness, then highlight guard.
  */
-export function applyPhotoAdjustments(imageData, adjustmentsIn) {
+export function applyPhotoAdjustments(imageData, adjustmentsIn, highlightReference) {
   const adjustments = normalizePhotoAdjustments(adjustmentsIn);
   const { data, width, height } = imageData;
-  const original = new Uint8ClampedArray(data);
+  const original = highlightReference || new Uint8ClampedArray(data);
   if (!isIdentityAdjustments(adjustments)) {
     applyToneAndChroma(data, adjustments);
     applyUnsharp(data, width, height, adjustments.sharpness);
@@ -334,8 +334,9 @@ export function applyPhotoAdjustments(imageData, adjustmentsIn) {
 
 /** Percentile stretch (clip ~1% tails), then the IDP preset on top. */
 export function applyAutoPhotoEnhance(imageData) {
+  const beforeStretch = new Uint8ClampedArray(imageData.data);
   applyPercentileStretch(imageData, AUTO_TAIL_CLIP);
-  applyPhotoAdjustments(imageData, IDP_SMART50_PHOTO_PRESET);
+  applyPhotoAdjustments(imageData, IDP_SMART50_PHOTO_PRESET, beforeStretch);
   return imageData;
 }
 
@@ -354,7 +355,9 @@ export function createSrgbCanvas(width, height) {
 async function sourceToBlob(source) {
   if (typeof Blob !== 'undefined' && source instanceof Blob) return source;
   if (source instanceof ArrayBuffer) return new Blob([source]);
-  if (ArrayBuffer.isView(source)) return new Blob([source.buffer]);
+  if (ArrayBuffer.isView(source)) {
+    return new Blob([new Uint8Array(source.buffer, source.byteOffset, source.byteLength)]);
+  }
   if (typeof source === 'string') {
     const res = await fetch(source, { credentials: 'same-origin' });
     if (!res.ok) throw new Error('photo fetch failed');
@@ -413,23 +416,27 @@ export async function preparePhotoForPrint(source, options = {}) {
     : normalizePhotoAdjustments(options.adjustments ?? loadPhotoPreset());
 
   const bitmap = await decodeOriginalBitmap(source);
-  const { canvas, ctx } = createSrgbCanvas(size.width, size.height);
-  drawCoverToSlot(ctx, bitmap, size.width, size.height);
-  if (typeof bitmap.close === 'function' && bitmap !== source) bitmap.close();
+  const owned = bitmap !== source;
+  try {
+    const { canvas, ctx } = createSrgbCanvas(size.width, size.height);
+    drawCoverToSlot(ctx, bitmap, size.width, size.height);
 
-  if (options.auto || !isIdentityAdjustments(adjustments)) {
-    const imageData = ctx.getImageData(0, 0, size.width, size.height);
-    if (options.auto) applyAutoPhotoEnhance(imageData);
-    else applyPhotoAdjustments(imageData, adjustments);
-    ctx.putImageData(imageData, 0, 0);
+    if (options.auto || !isIdentityAdjustments(adjustments)) {
+      const imageData = ctx.getImageData(0, 0, size.width, size.height);
+      if (options.auto) applyAutoPhotoEnhance(imageData);
+      else applyPhotoAdjustments(imageData, adjustments);
+      ctx.putImageData(imageData, 0, 0);
+    }
+
+    const blob = await canvasToPngBlob(canvas);
+    return {
+      blob,
+      width: size.width,
+      height: size.height,
+      adjustments,
+      canvas,
+    };
+  } finally {
+    if (owned && typeof bitmap.close === 'function') bitmap.close();
   }
-
-  const blob = await canvasToPngBlob(canvas);
-  return {
-    blob,
-    width: size.width,
-    height: size.height,
-    adjustments,
-    canvas,
-  };
 }
